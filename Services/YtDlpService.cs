@@ -12,6 +12,7 @@ using System.Text.Json;
 using System.Text.RegularExpressions;
 using System.Web;
 using YouPander.Models;
+using YouPander.Resources;
 using YouPander.Resources.Localization;
 using YouPander.ViewModels;
 
@@ -47,6 +48,24 @@ namespace YouPander.Services
         {
             Timeout = TimeSpan.FromMinutes(30)
         };
+
+        private static readonly HttpClient _httpClient = CreateHttpClient();
+
+        private static HttpClient CreateHttpClient()
+        {
+            var client = new HttpClient
+            {
+                Timeout = TimeSpan.FromMinutes(10)
+            };
+
+            client.DefaultRequestHeaders.UserAgent.ParseAdd("YouPander/1.0");
+
+            return client;
+        }
+        private sealed record YtDlpRelease(string Tag, string DownloadUrl, string Sha256);
+
+        private const string ProgressPrefix = "[PROGRESS]|";
+
         #endregion
 
         public YtDlpService(string path)
@@ -79,134 +98,307 @@ namespace YouPander.Services
         /// <summary>
         /// Descarga yt-dlp.exe si no existe todavía.
         /// </summary>
-        public async Task EnsureInstalledAsync()
-        {
-            #region Version con MAc
-            await _installationLock.WaitAsync();
+        //public async Task EnsureInstalledAsync()
+        //{
+        //    #region Version con MAc
+        //    await _installationLock.WaitAsync();
 
-            string tempPath = _path + ".download";
+        //    string tempPath = _path + ".download";
+
+        //    try
+        //    {
+        //        if (File.Exists(_path))
+        //        {
+        //            return;
+        //        }
+
+        //        string? directory = Path.GetDirectoryName(_path);
+
+        //        if (string.IsNullOrEmpty(directory))
+        //        {
+        //            throw new InvalidOperationException("No se pudo determinar el directorio de yt-dlp.");
+        //        }
+
+        //        Directory.CreateDirectory(directory);
+
+        //        using HttpClient client = new();
+
+        //        client.DefaultRequestHeaders.UserAgent.ParseAdd("YouPander/1.0");
+
+        //        using HttpResponseMessage apiResponse = await client.GetAsync(ReleasesApi);
+
+        //        apiResponse.EnsureSuccessStatusCode();
+
+        //        string json = await apiResponse.Content.ReadAsStringAsync();
+
+        //        using JsonDocument doc = JsonDocument.Parse(json);
+
+        //        JsonElement root = doc.RootElement;
+
+        //        string? latestTag = root.GetProperty("tag_name").GetString();
+
+        //        string assetName = GetYtDlpAssetName();
+
+        //        JsonElement asset = root.GetProperty("assets")
+        //            .EnumerateArray()
+        //            .FirstOrDefault(a =>
+        //                a.GetProperty("name").GetString() == assetName);
+
+        //        if (asset.ValueKind == JsonValueKind.Undefined)
+        //        {
+        //            throw new FileNotFoundException($"No se encontró el ejecutable oficial {assetName}.");
+        //        }
+
+        //        string? downloadUrl = asset
+        //            .GetProperty("browser_download_url")
+        //            .GetString();
+
+        //        string? digest = asset.TryGetProperty("digest", out var digestElement)
+        //            ? digestElement.GetString()
+        //            : null;
+
+        //        if (string.IsNullOrWhiteSpace(downloadUrl))
+        //        {
+        //            throw new InvalidOperationException("GitHub no proporcionó una URL de descarga válida.");
+        //        }
+
+        //        if (string.IsNullOrWhiteSpace(digest) || !digest.StartsWith("sha256:", StringComparison.OrdinalIgnoreCase))
+        //        {
+        //            throw new InvalidOperationException("GitHub no proporcionó un SHA-256 verificable para yt-dlp.");
+        //        }
+
+        //        if (File.Exists(tempPath))
+        //        {
+        //            File.Delete(tempPath);
+        //        }
+
+        //        using HttpResponseMessage downloadResponse = await client.GetAsync(downloadUrl, HttpCompletionOption.ResponseHeadersRead);
+
+        //        downloadResponse.EnsureSuccessStatusCode();
+
+        //        await using (Stream stream = await downloadResponse.Content.ReadAsStreamAsync())
+        //        await using (FileStream file = new(tempPath, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+        //        {
+        //            await stream.CopyToAsync(file);
+        //        }
+
+        //        // Verificar integridad SHA-256.
+        //        string expectedHash = digest["sha256:".Length..];
+
+        //        await using (FileStream file = File.OpenRead(tempPath))
+        //        {
+        //            byte[] hash = await SHA256.HashDataAsync(file);
+
+        //            string actualHash = Convert.ToHexString(hash);
+
+        //            if (!actualHash.Equals(expectedHash, StringComparison.OrdinalIgnoreCase))
+        //            {
+        //                throw new InvalidDataException("La comprobación SHA-256 de yt-dlp ha fallado.");
+        //            }
+        //        }
+
+        //        // macOS necesita permiso de ejecución.
+        //        if (OperatingSystem.IsMacCatalyst())
+        //        {
+        //            File.SetUnixFileMode(
+        //                tempPath,
+        //                UnixFileMode.UserRead |
+        //                UnixFileMode.UserWrite |
+        //                UnixFileMode.UserExecute |
+        //                UnixFileMode.GroupRead |
+        //                UnixFileMode.GroupExecute |
+        //                UnixFileMode.OtherRead |
+        //                UnixFileMode.OtherExecute);
+        //        }
+
+        //        // Instalar únicamente después de verificar el archivo.
+        //        File.Move(tempPath, _path, overwrite: true);
+
+        //        Preferences.Set("ytdlp_version", latestTag ?? "");
+        //    }
+        //    finally
+        //    {
+        //        if (File.Exists(tempPath))
+        //        {
+        //            File.Delete(tempPath);
+        //        }
+
+        //        _installationLock.Release();
+        //    }
+        //    #endregion
+        //}
+
+        /// <summary>
+        /// Instala yt-dlp si no existe o si el binario no funciona.
+        /// </summary>
+        public async Task EnsureInstalledAsync(CancellationToken ct = default)
+        {
+            await _installationLock.WaitAsync(ct);
 
             try
             {
-                if (File.Exists(_path))
+                if (File.Exists(_path) && await IsYtDlpWorkingAsync(ct))
                 {
                     return;
                 }
 
-                string? directory = Path.GetDirectoryName(_path);
+                YtDlpRelease release = await GetLatestReleaseAsync(ct);
 
-                if (string.IsNullOrEmpty(directory))
+                await InstallReleaseAsync(release, null, ct);
+            }
+            finally
+            {
+                _installationLock.Release();
+            }
+        }
+
+        private async Task<bool> IsYtDlpWorkingAsync(CancellationToken ct)
+        {
+            try
+            {
+                using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                timeout.CancelAfter(TimeSpan.FromSeconds(15));
+
+                string output = await RunAndCaptureAsync(new[] { "--version" }, timeout.Token);
+
+                return !string.IsNullOrWhiteSpace(output);
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch
+            {
+                // Binario corrupto, de 0 bytes o no ejecutable.
+                return false;
+            }
+        }
+
+        private async Task<YtDlpRelease> GetLatestReleaseAsync(CancellationToken ct)
+        {
+            using HttpResponseMessage response = await _httpClient.GetAsync(ReleasesApi, ct);
+
+            if (response.StatusCode == HttpStatusCode.Forbidden ||
+                response.StatusCode == HttpStatusCode.TooManyRequests)
+            {
+                throw new InvalidOperationException(
+                    "Se ha alcanzado el límite de peticiones de la API de GitHub. Inténtalo más tarde.");
+            }
+
+            response.EnsureSuccessStatusCode();
+
+            string json = await response.Content.ReadAsStringAsync(ct);
+
+            using JsonDocument doc = JsonDocument.Parse(json);
+
+            JsonElement root = doc.RootElement;
+
+            string tag = root.GetStringOrNull("tag_name")
+                ?? throw new InvalidDataException("La release no contiene tag_name.");
+
+            string assetName = GetYtDlpAssetName();
+
+            JsonElement asset = root.GetProperty("assets")
+                .EnumerateArray()
+                .FirstOrDefault(a => a.GetStringOrNull("name") == assetName);
+
+            if (asset.ValueKind == JsonValueKind.Undefined)
+            {
+                throw new FileNotFoundException($"No se encontró el ejecutable oficial {assetName}.");
+            }
+
+            string? url = asset.GetStringOrNull("browser_download_url");
+
+            if (url is null)
+            {
+                throw new InvalidOperationException("GitHub no proporcionó una URL de descarga válida.");
+            }
+
+            string? digest = asset.GetStringOrNull("digest");
+
+            if (digest is null || !digest.StartsWith("sha256:", StringComparison.OrdinalIgnoreCase))
+            {
+                throw new InvalidOperationException("GitHub no proporcionó un SHA-256 verificable para yt-dlp.");
+            }
+
+            return new YtDlpRelease(tag, url, digest["sha256:".Length..]);
+        }
+
+        /// <summary>
+        /// Descarga, verifica e instala la release. El llamador debe tener _installationLock.
+        /// </summary>
+        private async Task InstallReleaseAsync(YtDlpRelease release, IProgress<string>? progress, CancellationToken ct)
+        {
+            string tempPath = _path + ".download";
+
+            try
+            {
+                TryDeleteFile(tempPath);
+
+                using HttpResponseMessage response = await _httpClient.GetAsync(
+                    release.DownloadUrl, HttpCompletionOption.ResponseHeadersRead, ct);
+
+                response.EnsureSuccessStatusCode();
+
+                long total = response.Content.Headers.ContentLength ?? -1;
+                long downloaded = 0;
+                int lastPercent = -1;
+
+                await using (Stream stream = await response.Content.ReadAsStreamAsync(ct))
+                await using (var file = new FileStream(
+                    tempPath, FileMode.CreateNew, FileAccess.Write, FileShare.None,
+                    81920, FileOptions.Asynchronous))
                 {
-                    throw new InvalidOperationException("No se pudo determinar el directorio de yt-dlp.");
+                    byte[] buffer = new byte[81920];
+                    int read;
+
+                    while ((read = await stream.ReadAsync(buffer, ct)) > 0)
+                    {
+                        await file.WriteAsync(buffer.AsMemory(0, read), ct);
+
+                        downloaded += read;
+
+                        if (total > 0)
+                        {
+                            int percent = (int)(downloaded * 100 / total);
+
+                            if (percent != lastPercent)
+                            {
+                                lastPercent = percent;
+                                progress?.Report($"Descargando yt-dlp... {percent}%");
+                            }
+                        }
+                    }
                 }
 
-                Directory.CreateDirectory(directory);
-
-                using HttpClient client = new();
-
-                client.DefaultRequestHeaders.UserAgent.ParseAdd("YouPander/1.0");
-
-                using HttpResponseMessage apiResponse = await client.GetAsync(ReleasesApi);
-
-                apiResponse.EnsureSuccessStatusCode();
-
-                string json = await apiResponse.Content.ReadAsStringAsync();
-
-                using JsonDocument doc = JsonDocument.Parse(json);
-
-                JsonElement root = doc.RootElement;
-
-                string? latestTag = root.GetProperty("tag_name").GetString();
-
-                string assetName = GetYtDlpAssetName();
-
-                JsonElement asset = root.GetProperty("assets")
-                    .EnumerateArray()
-                    .FirstOrDefault(a =>
-                        a.GetProperty("name").GetString() == assetName);
-
-                if (asset.ValueKind == JsonValueKind.Undefined)
-                {
-                    throw new FileNotFoundException($"No se encontró el ejecutable oficial {assetName}.");
-                }
-
-                string? downloadUrl = asset
-                    .GetProperty("browser_download_url")
-                    .GetString();
-
-                string? digest = asset.TryGetProperty("digest", out var digestElement)
-                    ? digestElement.GetString()
-                    : null;
-
-                if (string.IsNullOrWhiteSpace(downloadUrl))
-                {
-                    throw new InvalidOperationException("GitHub no proporcionó una URL de descarga válida.");
-                }
-
-                if (string.IsNullOrWhiteSpace(digest) || !digest.StartsWith("sha256:", StringComparison.OrdinalIgnoreCase))
-                {
-                    throw new InvalidOperationException("GitHub no proporcionó un SHA-256 verificable para yt-dlp.");
-                }
-
-                if (File.Exists(tempPath))
-                {
-                    File.Delete(tempPath);
-                }
-
-                using HttpResponseMessage downloadResponse = await client.GetAsync(downloadUrl, HttpCompletionOption.ResponseHeadersRead);
-
-                downloadResponse.EnsureSuccessStatusCode();
-
-                await using (Stream stream = await downloadResponse.Content.ReadAsStreamAsync())
-                await using (FileStream file = new(tempPath, FileMode.CreateNew, FileAccess.Write, FileShare.None))
-                {
-                    await stream.CopyToAsync(file);
-                }
-
-                // Verificar integridad SHA-256.
-                string expectedHash = digest["sha256:".Length..];
-
+                // Verificar integridad antes de instalar.
                 await using (FileStream file = File.OpenRead(tempPath))
                 {
-                    byte[] hash = await SHA256.HashDataAsync(file);
+                    string actual = Convert.ToHexString(await SHA256.HashDataAsync(file, ct));
 
-                    string actualHash = Convert.ToHexString(hash);
-
-                    if (!actualHash.Equals(expectedHash, StringComparison.OrdinalIgnoreCase))
+                    if (!actual.Equals(release.Sha256, StringComparison.OrdinalIgnoreCase))
                     {
                         throw new InvalidDataException("La comprobación SHA-256 de yt-dlp ha fallado.");
                     }
                 }
 
-                // macOS necesita permiso de ejecución.
                 if (OperatingSystem.IsMacCatalyst())
                 {
                     File.SetUnixFileMode(
                         tempPath,
-                        UnixFileMode.UserRead |
-                        UnixFileMode.UserWrite |
-                        UnixFileMode.UserExecute |
-                        UnixFileMode.GroupRead |
-                        UnixFileMode.GroupExecute |
-                        UnixFileMode.OtherRead |
-                        UnixFileMode.OtherExecute);
+                        UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute |
+                        UnixFileMode.GroupRead | UnixFileMode.GroupExecute |
+                        UnixFileMode.OtherRead | UnixFileMode.OtherExecute);
                 }
 
-                // Instalar únicamente después de verificar el archivo.
                 File.Move(tempPath, _path, overwrite: true);
 
-                Preferences.Set("ytdlp_version", latestTag ?? "");
+                Preferences.Set("ytdlp_version", release.Tag);
             }
             finally
             {
-                if (File.Exists(tempPath))
-                {
-                    File.Delete(tempPath);
-                }
-
-                _installationLock.Release();
+                TryDeleteFile(tempPath);
             }
-            #endregion
         }
 
         private static string GetYtDlpAssetName()
@@ -661,8 +853,14 @@ namespace YouPander.Services
                 UseShellExecute = false,
                 RedirectStandardOutput = true,
                 RedirectStandardError = true,
+                StandardOutputEncoding = Encoding.UTF8,
+                StandardErrorEncoding = Encoding.UTF8,
                 CreateNoWindow = true
             };
+
+            startInfo.ArgumentList.Add("--ignore-config");
+            startInfo.ArgumentList.Add("--encoding");
+            startInfo.ArgumentList.Add("utf-8");
 
             foreach (string argument in arguments)
             {
@@ -718,7 +916,7 @@ namespace YouPander.Services
         }
 
 
-        public async Task DownloadAsync(string url, string output, string format, IProgress<string> progress, CancellationToken token, string? formatID = null, string? TargetExtension = null)
+        public async Task DownloadAsync(string url, string output, string format, IProgress<string> progress, CancellationToken token, string? formatID = null, string? TargetExtension = null, bool IsVideo = true)
         {
             Directory.CreateDirectory(output);
 
@@ -876,25 +1074,37 @@ namespace YouPander.Services
                 return string.Empty;
             }
 
-            if (line.Contains("[download]"))
+            if (line.StartsWith(ProgressPrefix, StringComparison.Ordinal))
             {
-                var match = Regex.Match(line,
-                    @"(\d{1,3}(?:[\.,]\d+)?)%.*?(?:at\s+([\d\.,]+\s*\w+/s))?.*?(?:ETA\s+([\d:]+))?"
-                );
+                string[] parts = line[ProgressPrefix.Length..].Split('|');
 
-                if (match.Success)
+                string percent = CleanField(parts.ElementAtOrDefault(0));
+                string speed = CleanField(parts.ElementAtOrDefault(1));
+                string eta = CleanField(parts.ElementAtOrDefault(2));
+
+                if (percent.Length == 0)
                 {
-                    string percent = match.Groups[1].Value;
-                    string speed = match.Groups[2].Value;
-
-                    if (!string.IsNullOrWhiteSpace(speed))
-                    {
-                        return $"{Strings.Downloading}... {percent}% ({speed})";
-                    }
-
-                    return $"{Strings.Downloading}... {percent}%";
+                    return $"{Strings.Downloading}...";
                 }
 
+                var text = new StringBuilder($"{Strings.Downloading}... {percent}");
+
+                if (speed.Length > 0)
+                {
+                    text.Append($" ({speed})");
+                }
+
+                if (eta.Length > 0)
+                {
+                    text.Append($" ETA {eta}");
+                }
+
+                return text.ToString();
+            }
+
+
+            if (line.Contains("[download]", StringComparison.OrdinalIgnoreCase))
+            {
                 return $"{Strings.Downloading}...";
             }
 
@@ -918,10 +1128,29 @@ namespace YouPander.Services
             return string.Empty;
         }
 
+        /// <summary>
+        /// Limpia un campo del template. Devuelve vacío si yt-dlp
+        /// no conoce el valor (Unknown, N/A...).
+        /// </summary>
+        private static string CleanField(string? value)
+        {
+            if (string.IsNullOrWhiteSpace(value))
+            {
+                return string.Empty;
+            }
+
+            value = value.Trim();
+
+            return value.StartsWith("Unknown", StringComparison.OrdinalIgnoreCase) ||
+                   value.Equals("N/A", StringComparison.OrdinalIgnoreCase)
+                ? string.Empty
+                : value;
+        }
+
         public async Task<List<FormatOption>> FetchFormatsAsync(string url, CancellationToken ct = default)
         {
             #region Version 3
-
+            url = ValidateUrl(url);
             var arguments = new List<string>();
 
             if (IsPlaylist(url))
@@ -930,6 +1159,7 @@ namespace YouPander.Services
                 {
                     "-J",
                     "--playlist-items", "1",
+                    "--",
                     url
                 });
             }
@@ -938,25 +1168,21 @@ namespace YouPander.Services
                 arguments.AddRange(new[]
                 {
                     "-J",
+                    "--no-playlist",
+                    "--",
                     url
                 });
             }
 
-            var raw = await Task.Run(() => RunAndCaptureAsync(arguments, ct), ct);
+            string raw = await RunAndCaptureAsync(arguments, ct);
 
-            int jsonIndex = FindJsonStart(raw);
-            if (jsonIndex < 0)
-            {
-                return new List<FormatOption>();
-            }
-
-            using var doc = JsonDocument.Parse(raw.AsMemory(jsonIndex));
-            var root = doc.RootElement;
+            using JsonDocument doc = ParseYtDlpJson(raw);
+            JsonElement root = doc.RootElement;
 
             JsonElement target = root;
-            if (root.TryGetProperty("entries", out var entries))
+            if (root.TryGetProperty("entries", out JsonElement entries))
             {
-                var first = entries.EnumerateArray().FirstOrDefault();
+                JsonElement first = entries.EnumerateArray().FirstOrDefault();
                 if (first.ValueKind == JsonValueKind.Undefined)
                 {
                     return new List<FormatOption>();
@@ -964,7 +1190,7 @@ namespace YouPander.Services
                 target = first;
             }
 
-            if (!target.TryGetProperty("formats", out var formats))
+            if (!target.TryGetProperty("formats", out JsonElement formats))
             {
                 return new List<FormatOption>();
             }
@@ -993,6 +1219,25 @@ namespace YouPander.Services
             return -1;
         }
 
+        private static JsonDocument ParseYtDlpJson(string stdout)
+        {
+            if (string.IsNullOrWhiteSpace(stdout))
+            {
+                throw new InvalidDataException("yt-dlp no devolvió ningún contenido.");
+            }
+
+            try
+            {
+                return JsonDocument.Parse(stdout);
+            }
+            catch (JsonException ex)
+            {
+                string preview = stdout.Length > 300 ? stdout[..300] + "..." : stdout;
+
+                throw new InvalidDataException($"yt-dlp no devolvió JSON válido.\nRespuesta:\n{preview}", ex);
+            }
+        }
+
         private static List<FormatOption> ParseBestFormats(JsonElement formats, int topPerFormat = 2)
         {
             // Siempre ofrecemos MP3 como opción de extracción de audio
@@ -1014,8 +1259,8 @@ namespace YouPander.Services
 
             foreach (var f in formats.EnumerateArray())
             {
-                string vcodec = f.GetStringOrEmpty("vcodec") ?? "none";
-                string acodec = f.GetStringOrEmpty("acodec") ?? "none";
+                string vcodec = f.GetStringOrNull("vcodec") ?? "none";
+                string acodec = f.GetStringOrNull("acodec") ?? "none";
                 string ext = f.GetStringOrEmpty("ext") ?? "";
                 string fmtId = f.GetStringOrEmpty("format_id") ?? "";
 
@@ -1109,6 +1354,24 @@ namespace YouPander.Services
 
         #region Clean URL (no list/playlists)
 
+        private static string ValidateUrl(string url)
+        {
+            if (string.IsNullOrWhiteSpace(url))
+            {
+                throw new ArgumentException("La URL no puede estar vacía.", nameof(url));
+            }
+
+            url = url.Trim();
+
+            if (!Uri.TryCreate(url, UriKind.Absolute, out Uri? uri) ||
+                (uri.Scheme != Uri.UriSchemeHttp && uri.Scheme != Uri.UriSchemeHttps))
+            {
+                throw new ArgumentException("La URL debe ser una dirección http o https válida.", nameof(url));
+            }
+
+            return uri.AbsoluteUri;
+        }
+
         public string CleanYouTubeUrl(string url)
         {
             if (string.IsNullOrWhiteSpace(url))
@@ -1153,30 +1416,14 @@ namespace YouPander.Services
                 "--no-warnings",
                 "--flat-playlist",
                 "-J",
-                url
+                "--",
+                ValidateUrl(url)
             };
 
-            var raw = await RunAndCaptureAsync(arguments, ct);
+            string raw = await RunAndCaptureAsync(arguments, ct);
 
-            if (string.IsNullOrWhiteSpace(raw))
-            {
-                throw new Exception("yt-dlp no devolvió ningún contenido.");
-            }
-
-            // Localizar el inicio del JSON.
-            int jsonStart = FindJsonStart(raw);
-
-            if (jsonStart < 0)
-            {
-                throw new Exception($"yt-dlp no devolvió JSON válido.\nRespuesta:\n{raw}");
-            }
-
-            // Extraer únicamente el JSON.
-            string jsonOnly = raw.Substring(jsonStart).Trim();
-
-            using var doc = JsonDocument.Parse(jsonOnly);
-
-            var root = doc.RootElement;
+            using JsonDocument doc = ParseYtDlpJson(raw);
+            JsonElement root = doc.RootElement;
 
             var results = new List<VideoInfo>();
 
@@ -1246,7 +1493,7 @@ namespace YouPander.Services
                 {
                     DurationSeconds = seconds;
 
-                    Duration = TimeSpan.FromSeconds(seconds).ToString(@"m\:ss");
+                    Duration = FormatDuration(seconds);
                 }
 
                 string thumbnail = string.Empty;
@@ -1263,16 +1510,21 @@ namespace YouPander.Services
 
                 var id = el.GetStringOrEmpty("id");
 
-                var url = !string.IsNullOrWhiteSpace(el.GetStringOrEmpty("webpage_url")) ? el.GetStringOrEmpty("webpage_url") :
-                    !string.IsNullOrWhiteSpace(el.GetStringOrEmpty("url")) ? el.GetStringOrEmpty("url") :
-                    !string.IsNullOrWhiteSpace(el.GetStringOrEmpty("original_url")) ? el.GetStringOrEmpty("original_url") :
-                    BuildUrlFromId(el, id);
+                //var url = !string.IsNullOrWhiteSpace(el.GetStringOrEmpty("webpage_url")) ? el.GetStringOrEmpty("webpage_url") :
+                //    !string.IsNullOrWhiteSpace(el.GetStringOrEmpty("url")) ? el.GetStringOrEmpty("url") :
+                //    !string.IsNullOrWhiteSpace(el.GetStringOrEmpty("original_url")) ? el.GetStringOrEmpty("original_url") :
+                //    BuildUrlFromId(el, id);
+
+                var url = el.GetStringOrNull("webpage_url")
+                    ?? el.GetStringOrNull("url")
+                    ?? el.GetStringOrNull("original_url")
+                    ?? BuildUrlFromId(el, id);
 
                 return new VideoInfo
                 {
                     Id = id,
                     Title = el.GetStringOrEmpty("title"),
-                    Channel = el.GetStringOrEmpty("channel") ?? el.GetStringOrEmpty("uploader"),
+                    Channel = el.GetStringOrNull("channel") ?? el.GetStringOrNull("uploader") ?? string.Empty,
                     Thumbnail = thumbnail,
                     Url = url,
                     Duration = Duration,
@@ -1296,6 +1548,20 @@ namespace YouPander.Services
                 var aux = ex;
                 throw;
             }
+        }
+
+        private static string FormatDuration(double totalSeconds)
+        {
+            if (totalSeconds < 0 || double.IsNaN(totalSeconds) || double.IsInfinity(totalSeconds))
+            {
+                return string.Empty;
+            }
+
+            TimeSpan time = TimeSpan.FromSeconds(Math.Round(totalSeconds));
+
+            return time.TotalHours >= 1
+                ? $"{(int)time.TotalHours}:{time.Minutes:00}:{time.Seconds:00}"
+                : $"{time.Minutes}:{time.Seconds:00}";
         }
 
         private static int? GetInt32(JsonElement el, string property)
@@ -1334,8 +1600,8 @@ namespace YouPander.Services
             if (string.IsNullOrEmpty(id))
                 return string.Empty;
 
-            var extractor = el.GetStringOrEmpty("ie_key")
-                         ?? el.GetStringOrEmpty("extractor")
+            var extractor = el.GetStringOrNull("ie_key")
+                         ?? el.GetStringOrNull("extractor")
                          ?? string.Empty;
 
             return extractor?.ToLowerInvariant() switch
@@ -1523,23 +1789,31 @@ namespace YouPander.Services
         //    return [.. commonArgs, .. formatArgs, url];
         //}
 
-        private List<string> BuildArguments(string url, string output, string format, string? formatId = null, string? targetExt = null)
+        private List<string> BuildArguments(string url, string output, string format, string? formatId = null, string? targetExt = null, bool IsVideo = true)
         {
             var args = new List<string>
             {
                 "-o",
-                Path.Combine(output, "%(title)s.%(ext)s"),
-
+                Path.Combine(output, "%(title).150B.%(ext)s"),
+                "--windows-filenames",
+                
                 "--ffmpeg-location",
                 _ffmpegPath,
 
                 "--newline",
+                "--no-colors",
+                "--progress-template",
+                "download:" + ProgressPrefix +
+                "%(progress._percent_str)s|%(progress._speed_str)s|%(progress._eta_str)s|%(info.vcodec)s",
+                
                 "--embed-metadata",
+                "--convert-thumbnails", "jpg",
                 "--embed-thumbnail"
             };
 
             if (formatId == "mp3")
             {
+                // Extracción de audio a MP3.
                 args.AddRange(new[]
                 {
                     "-x",
@@ -1547,8 +1821,18 @@ namespace YouPander.Services
                     "--audio-quality", "0"
                 });
             }
+            else if (!string.IsNullOrEmpty(formatId) && !IsVideo)
+            {
+                // Audio nativo (m4a, opus, webm...): se descarga tal cual,
+                // sin mezclar ni recodificar.
+                args.AddRange(new[]
+                {
+                    "-f", formatId
+                });
+            }
             else if (!string.IsNullOrEmpty(formatId))
             {
+                // Vídeo con formatId concreto + mejor audio compatible con el contenedor.
                 string mergeExt = targetExt?.ToLowerInvariant() switch
                 {
                     "webm" => "webm",
@@ -1560,19 +1844,15 @@ namespace YouPander.Services
                     ? $"{formatId}+bestaudio[ext=webm]/bestaudio"
                     : $"{formatId}+bestaudio[ext=m4a]/bestaudio";
 
-                string audioCodec = mergeExt == "webm"
-                    ? "ffmpeg:-c:a libopus -b:a 192k"
-                    : "ffmpeg:-c:a aac -b:a 192k";
-
                 args.AddRange(new[]
                 {
                     "-f", audioSelector,
-                    "--merge-output-format", mergeExt,
-                    "--postprocessor-args", audioCodec
+                    "--merge-output-format", mergeExt
                 });
             }
             else if (format.Contains("Audio", StringComparison.OrdinalIgnoreCase))
             {
+                // Sin formatId pero se pidió audio: MP3.
                 args.AddRange(new[]
                 {
                     "-x",
@@ -1582,16 +1862,23 @@ namespace YouPander.Services
             }
             else
             {
+                // Por defecto: mejor vídeo + mejor audio, en mp4.
+                // El recodificado de audio se limita a la mezcla (Merger).
                 args.AddRange(new[]
                 {
-                    "-f", "bestvideo+bestaudio/best",
+                    "-f",
+                    "bestvideo+bestaudio/best",
                     "--merge-output-format", "mp4",
-                    "--postprocessor-args",
-                    "ffmpeg:-c:a aac -b:a 192k"
+                    "--postprocessor-args", 
+                    "Merger:-c:a aac -b:a 192k"
                 });
             }
 
-            args.Add(url);
+            // Una sola descarga (sin playlist) y "--" para que la URL
+            // nunca se interprete como una opción de yt-dlp.
+            args.Add("--no-playlist");
+            args.Add("--");
+            args.Add(ValidateUrl(url));
 
             return args;
         }
@@ -1603,102 +1890,150 @@ namespace YouPander.Services
 
         private const string ReleasesApi = "https://api.github.com/repos/yt-dlp/yt-dlp/releases/latest";
 
-        public async Task<string?> CheckAndUpdateAsync(IProgress<string>? progress = null)
+        //public async Task<string?> CheckAndUpdateAsync(IProgress<string>? progress = null)
+        //{
+        //    try
+        //    {
+        //        progress?.Report("Comprobando actualizaciones de yt-dlp...");
+
+        //        using var http = new HttpClient();
+        //        http.DefaultRequestHeaders.UserAgent.ParseAdd("YouPander/1.0");
+
+        //        var json = await http.GetStringAsync(ReleasesApi);
+        //        using var doc = JsonDocument.Parse(json);
+        //        var latestTag = doc.RootElement.GetProperty("tag_name").GetString();
+        //        var currentTag = Preferences.Get("ytdlp_version", "");
+
+        //        if (latestTag == currentTag)
+        //        {
+        //            progress?.Report("yt-dlp ya está actualizado.");
+        //            return null;
+        //        }
+
+        //        progress?.Report($"Nueva versión encontrada: {latestTag}. Descargando...");
+
+        //        // Buscar la URL del asset correcto (yt-dlp.exe en Windows)
+        //        string assetName = GetYtDlpAssetName();
+        //        var assets = doc.RootElement.GetProperty("assets");
+
+        //        var asset = assets.EnumerateArray().FirstOrDefault(a => a.GetProperty("name").GetString() == assetName);
+
+        //        if (asset.ValueKind == JsonValueKind.Undefined)
+        //        {
+        //            throw new FileNotFoundException($"No se encontró {assetName}.");
+        //        }
+
+        //        string? downloadUrl = asset.GetProperty("browser_download_url").GetString();
+
+        //        if (string.IsNullOrEmpty(downloadUrl))
+        //        {
+        //            progress?.Report("No se encontró el asset de descarga.");
+        //            return null;
+        //        }
+
+        //        // Descargar a un fichero temporal primero — si falla, el binario actual queda intacto
+        //        var tempPath = _path + ".tmp";
+
+        //        using var response = await http.GetAsync(downloadUrl, HttpCompletionOption.ResponseHeadersRead);
+        //        response.EnsureSuccessStatusCode();
+
+        //        var totalBytes = response.Content.Headers.ContentLength ?? -1;
+        //        var downloadedBytes = 0L;
+
+        //        await using var stream = await response.Content.ReadAsStreamAsync();
+        //        await using var fs = new FileStream(tempPath, FileMode.Create, FileAccess.Write, FileShare.None);
+
+        //        var buffer = new byte[81920]; // 80 KB por chunk
+        //        int read;
+        //        while ((read = await stream.ReadAsync(buffer)) > 0)
+        //        {
+        //            await fs.WriteAsync(buffer.AsMemory(0, read));
+        //            downloadedBytes += read;
+
+        //            if (totalBytes > 0)
+        //            {
+        //                var pct = (int)(downloadedBytes * 100 / totalBytes);
+        //                progress?.Report($"Descargando yt-dlp... {pct}%");
+        //            }
+        //        }
+
+        //        // Reemplazar el binario actual con el nuevo
+        //        // Cerrar el archivo descargado
+        //        fs.Close();
+
+        //        // Dar permisos de ejecución en Mac Catalyst
+        //        if (OperatingSystem.IsMacCatalyst())
+        //        {
+        //            File.SetUnixFileMode(
+        //                tempPath,
+        //                UnixFileMode.UserRead |
+        //                UnixFileMode.UserWrite |
+        //                UnixFileMode.UserExecute |
+        //                UnixFileMode.GroupRead |
+        //                UnixFileMode.GroupExecute |
+        //                UnixFileMode.OtherRead |
+        //                UnixFileMode.OtherExecute);
+        //        }
+
+        //        // Sustituir el ejecutable anterior
+        //        File.Move(tempPath, _path, overwrite: true);
+
+        //        Preferences.Set("ytdlp_version", latestTag ?? "");
+        //        progress?.Report($"yt-dlp actualizado a {latestTag}.");
+        //        return latestTag;
+        //    }
+        //    catch (Exception ex)
+        //    {
+        //        progress?.Report($"Error al actualizar yt-dlp: {ex.Message}");
+        //        return null;
+        //    }
+        //}
+        public async Task<string?> CheckAndUpdateAsync(IProgress<string>? progress = null, CancellationToken ct = default)
         {
+            await _installationLock.WaitAsync(ct);
+
             try
             {
+                // No sustituir el ejecutable mientras haya descargas en curso.
+                lock (_processLock)
+                {
+                    if (_activeProcesses.Count > 0)
+                    {
+                        progress?.Report("Hay descargas en curso. La actualización se aplaza.");
+                        return null;
+                    }
+                }
+
                 progress?.Report("Comprobando actualizaciones de yt-dlp...");
 
-                using var http = new HttpClient();
-                http.DefaultRequestHeaders.UserAgent.ParseAdd("YouPander/1.0");
+                YtDlpRelease release = await GetLatestReleaseAsync(ct);
 
-                var json = await http.GetStringAsync(ReleasesApi);
-                using var doc = JsonDocument.Parse(json);
-                var latestTag = doc.RootElement.GetProperty("tag_name").GetString();
-                var currentTag = Preferences.Get("ytdlp_version", "");
-
-                if (latestTag == currentTag)
+                if (release.Tag == Preferences.Get("ytdlp_version", "") && File.Exists(_path))
                 {
                     progress?.Report("yt-dlp ya está actualizado.");
                     return null;
                 }
 
-                progress?.Report($"Nueva versión encontrada: {latestTag}. Descargando...");
+                progress?.Report($"Nueva versión encontrada: {release.Tag}. Descargando...");
 
-                // Buscar la URL del asset correcto (yt-dlp.exe en Windows)
-                string assetName = GetYtDlpAssetName();
-                var assets = doc.RootElement.GetProperty("assets");
+                await InstallReleaseAsync(release, progress, ct);
 
-                var asset = assets.EnumerateArray().FirstOrDefault(a => a.GetProperty("name").GetString() == assetName);
+                progress?.Report($"yt-dlp actualizado a {release.Tag}.");
 
-                if (asset.ValueKind == JsonValueKind.Undefined)
-                {
-                    throw new FileNotFoundException($"No se encontró {assetName}.");
-                }
-
-                string? downloadUrl = asset.GetProperty("browser_download_url").GetString();
-
-                if (string.IsNullOrEmpty(downloadUrl))
-                {
-                    progress?.Report("No se encontró el asset de descarga.");
-                    return null;
-                }
-
-                // Descargar a un fichero temporal primero — si falla, el binario actual queda intacto
-                var tempPath = _path + ".tmp";
-
-                using var response = await http.GetAsync(downloadUrl, HttpCompletionOption.ResponseHeadersRead);
-                response.EnsureSuccessStatusCode();
-
-                var totalBytes = response.Content.Headers.ContentLength ?? -1;
-                var downloadedBytes = 0L;
-
-                await using var stream = await response.Content.ReadAsStreamAsync();
-                await using var fs = new FileStream(tempPath, FileMode.Create, FileAccess.Write, FileShare.None);
-
-                var buffer = new byte[81920]; // 80 KB por chunk
-                int read;
-                while ((read = await stream.ReadAsync(buffer)) > 0)
-                {
-                    await fs.WriteAsync(buffer.AsMemory(0, read));
-                    downloadedBytes += read;
-
-                    if (totalBytes > 0)
-                    {
-                        var pct = (int)(downloadedBytes * 100 / totalBytes);
-                        progress?.Report($"Descargando yt-dlp... {pct}%");
-                    }
-                }
-
-                // Reemplazar el binario actual con el nuevo
-                // Cerrar el archivo descargado
-                fs.Close();
-
-                // Dar permisos de ejecución en Mac Catalyst
-                if (OperatingSystem.IsMacCatalyst())
-                {
-                    File.SetUnixFileMode(
-                        tempPath,
-                        UnixFileMode.UserRead |
-                        UnixFileMode.UserWrite |
-                        UnixFileMode.UserExecute |
-                        UnixFileMode.GroupRead |
-                        UnixFileMode.GroupExecute |
-                        UnixFileMode.OtherRead |
-                        UnixFileMode.OtherExecute);
-                }
-
-                // Sustituir el ejecutable anterior
-                File.Move(tempPath, _path, overwrite: true);
-
-                Preferences.Set("ytdlp_version", latestTag ?? "");
-                progress?.Report($"yt-dlp actualizado a {latestTag}.");
-                return latestTag;
+                return release.Tag;
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
             }
             catch (Exception ex)
             {
                 progress?.Report($"Error al actualizar yt-dlp: {ex.Message}");
                 return null;
+            }
+            finally
+            {
+                _installationLock.Release();
             }
         }
 

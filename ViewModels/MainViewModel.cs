@@ -437,7 +437,12 @@ public class MainViewModel : BaseViewModel, IQueryAttributable
                     }
                 }
 
-                await _ytDlp.DownloadAsync(item.Url, FinalDownloadPath, SelectedFormat, progress, token, SelectedFormatOption?.FormatId, SelectedFormatOption?.Extension);
+                //await _ytDlp.DownloadAsync(item.Url, FinalDownloadPath, SelectedFormat, progress, token, SelectedFormatOption?.FormatId, SelectedFormatOption?.Extension);
+                await _ytDlp.DownloadAsync(
+                    item.Url, FinalDownloadPath, SelectedFormat, progress, token,
+                    formatID: SelectedFormatOption?.FormatId,
+                    TargetExtension: SelectedFormatOption?.Extension,
+                    IsVideo: SelectedFormatOption?.IsVideo ?? false);
 
                 item.IsDownloaded = true;
                 item.Progress = 1.0;
